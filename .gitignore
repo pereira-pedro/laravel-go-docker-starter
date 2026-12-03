@@ -1,0 +1,22 @@
+# Environment files hold credentials or machine-specific settings: never commit them.
+.env
+.env.dev
+.env.prod
+.env.*.local
+
+# Docker secrets live in ./secrets (secrets/.gitignore keeps only the directory).
+# Backups contain production data.
+/backups/
+
+# Local tooling
+.DS_Store
+
+# Laravel Go
+/app
+/node_modules
+/.vite
+/public/build
+/public/hot
+/bootstrap/ssr
+/storage/framework/air
+/storage/framework/air-queue

@@ -1,0 +1,258 @@
+# Production stack: app (Supervisor: HTTP server + queue worker) + postgres + redis.
+#
+# Self-contained: it does not depend on any other compose file. Always run it through
+# the Makefile (or with `--env-file .env.prod -f docker-compose.prod.yml`).
+# Configuration lives in .env.prod (copy .env.prod.example) and credentials are Docker
+# Secrets files outside the checkout (run `make secrets`). Nothing sensitive is stored in this file.
+#
+# NOTE: Docker Compose standalone secrets are bind-mounted FILES. They are not encrypted at
+# rest and are not the encrypted secret store of Docker Swarm. Protect the host and the
+# external secrets directory accordingly (see README.md).
+#
+# The project name keeps networks, volumes and credentials separate from the dev stack.
+name: ${PROJECT:-laravel-go}-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  app:
+    <<: *hardening
+    # No default tag on purpose: production never runs "latest". Pull this image from a
+    # registry (APP_IMAGE=registry.example.com/team/app) or build it with `make prod-build`.
+    image: ${APP_IMAGE:-laravel-go-app}:${APP_VERSION:?set APP_VERSION in .env.prod to an immutable tag such as 1.0.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+      args:
+        APP_UID: ${APP_UID:-10001}
+        APP_GID: ${APP_GID:-10001}
+        VERSION: ${APP_VERSION}
+        REVISION: ${APP_REVISION:-unknown}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    # Lets the unprivileged user read the group-readable secret files (see generate-secrets.sh).
+    group_add:
+      - "${SECRETS_GID:-1000}"
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_NAME: ${APP_NAME:-Laravel}
+      # Must be the public address: in production Laravel only answers requests for this host.
+      APP_URL: ${APP_URL:?set APP_URL in .env.prod to the public URL of the application}
+      APP_BASE_PATH: /app
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: "8000"
+      # Time the server waits for in-flight requests; keep it below SERVER_STOP_TIMEOUT.
+      SERVER_SHUTDOWN_TIMEOUT: ${SERVER_SHUTDOWN_TIMEOUT:-25}
+      SERVER_STOP_TIMEOUT: ${SERVER_STOP_TIMEOUT:-30}
+      WORKER_STOP_TIMEOUT: ${WORKER_STOP_TIMEOUT:-120}
+      QUEUE_WORKER_ARGS: ${QUEUE_WORKER_ARGS:-}
+      LOG_CHANNEL: stderr
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      INERTIA_SSR: "false"
+      # Only these peers may set X-Forwarded-* headers. Anything else is ignored.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-${EDGE_SUBNET:-10.213.250.0/24}}
+      SESSION_SECURE_COOKIE: ${SESSION_SECURE_COOKIE:-}
+      # Connection settings without credentials. The passwords are read from the secret
+      # files below by the application itself (secrets/ and bootstrap/runtime.go).
+      DATABASE_URL: postgres://${POSTGRES_APP_USER:-laravel}@postgres:5432/${POSTGRES_APP_DB:-laravel}?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      REDIS_DB: "0"
+      REDIS_CACHE_DB: "1"
+      CACHE_STORE: redis
+      SESSION_DRIVER: redis
+      QUEUE_CONNECTION: redis
+      APP_KEY_FILE: /run/secrets/app_key
+      DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      TZ: UTC
+    secrets:
+      - app_key
+      - postgres_password
+      - redis_password
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    volumes:
+      - app-storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # "ready" = GET /up returns 200 AND PostgreSQL and Redis are reachable.
+      # Use "live" to check the HTTP server alone (see docker/scripts/healthcheck.sh).
+      test: ["CMD", "/usr/local/lib/laravel-go/healthcheck.sh", "ready"]
+      interval: 15s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    # Must exceed the longest stop timeout (worker: WORKER_STOP_TIMEOUT) plus a margin.
+    stop_grace_period: ${APP_STOP_GRACE_PERIOD:-135s}
+    deploy:
+      resources:
+        limits:
+          cpus: ${APP_CPUS:-1.0}
+          memory: ${APP_MEMORY:-512M}
+    networks:
+      - edge
+      - backend
+    logging: *default-logging
+
+  postgres:
+    <<: *hardening
+    image: ${POSTGRES_IMAGE:-postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}
+    user: postgres
+    group_add:
+      - "${SECRETS_GID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/postgresql
+    environment:
+      # Admin superuser: maintenance only. The application connects as POSTGRES_APP_USER.
+      POSTGRES_USER: ${POSTGRES_USER:-pgadmin}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      POSTGRES_DB: postgres
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+      # Application role and database, created once by docker/postgres/init/10-app-role.sh.
+      APP_DB_USER: ${POSTGRES_APP_USER:-laravel}
+      APP_DB_PASSWORD_FILE: /run/secrets/postgres_password
+      APP_DB_NAME: ${POSTGRES_APP_DB:-laravel}
+      TZ: UTC
+      PGTZ: UTC
+    command: ["postgres", "-c", "timezone=UTC", "-c", "log_timezone=UTC"]
+    secrets:
+      - postgres_admin_password
+      - postgres_password
+    volumes:
+      # PostgreSQL 18+ images keep PGDATA in /var/lib/postgresql/18/docker and declare
+      # /var/lib/postgresql as the volume (older images used /var/lib/postgresql/data).
+      - postgres-data:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1 so the temporary init-time server (unix socket only) does not count as ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: ${POSTGRES_CPUS:-1.0}
+          memory: ${POSTGRES_MEMORY:-1G}
+    # No published ports: the database is reachable only from the private backend network.
+    networks:
+      - backend
+    logging: *default-logging
+
+  redis:
+    <<: *hardening
+    image: ${REDIS_IMAGE:-redis:8.8.4-alpine3.23@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5}
+    user: redis
+    group_add:
+      - "${SECRETS_GID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    # The entrypoint turns the secret into a requirepass include file at start-up.
+    entrypoint: ["sh", "/usr/local/bin/redis-entrypoint.sh"]
+    command: ["--maxmemory", "${REDIS_MAXMEMORY:-256mb}"]
+    environment:
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+    secrets:
+      - redis_password
+    volumes:
+      - redis-data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./docker/redis/entrypoint.prod.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    healthcheck:
+      # REDISCLI_AUTH keeps the password out of the command line; redis-cli exits 0 even on
+      # an error reply (NOAUTH), so the answer itself is checked.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: ${REDIS_CPUS:-0.5}
+          memory: ${REDIS_MEMORY:-384M}
+    networks:
+      - backend
+    logging: *default-logging
+
+  # --- Running the queue worker in its own container (future scaling) -----------------------
+  # Same image, so no extra build. To switch:
+  #   1. in "app" set:  command: ["/app/app"]          (HTTP server only, no Supervisor)
+  #   2. enable this service and scale it independently:  --scale worker=N
+  #
+  # worker:
+  #   <<: *hardening
+  #   image: ${APP_IMAGE:-laravel-go-app}:${APP_VERSION}
+  #   init: true
+  #   restart: unless-stopped
+  #   read_only: true
+  #   tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+  #   group_add: ["${SECRETS_GID:-1000}"]
+  #   command: ["/app/app", "queue:work", "--concurrency=4"]
+  #   environment: *copy the environment of "app"*  (an anchor works well here)
+  #   secrets: [app_key, postgres_password, redis_password]
+  #   volumes: [app-storage:/app/storage]
+  #   depends_on: {postgres: {condition: service_healthy}, redis: {condition: service_healthy}}
+  #   stop_grace_period: 135s
+  #   networks: [backend]            # the worker does not need the public network
+  #   logging: *default-logging
+
+networks:
+  # Outside world: the only network with outbound access and published ports. A reverse
+  # proxy running as a container joins it; a proxy on the host uses the published port.
+  # The subnet is fixed so TRUSTED_PROXIES can name exactly the peers allowed to set
+  # X-Forwarded-* headers (containers still get dynamic addresses: no fixed IPs).
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-10.213.250.0/24}
+  # Private: PostgreSQL and Redis live only here and have no route to the outside.
+  backend:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres-data:
+  redis-data:
+    name: ${REDIS_VOLUME:-${COMPOSE_PROJECT_NAME}_redis-data}
+  app-storage:
+
+# File-based secrets (Compose standalone). Created by docker/scripts/generate-secrets.sh.
+secrets:
+  app_key:
+    file: ${HOME:?}/.config/laravel-go/${COMPOSE_PROJECT_NAME}/secrets/app_key
+  postgres_admin_password:
+    file: ${HOME:?}/.config/laravel-go/${COMPOSE_PROJECT_NAME}/secrets/postgres_admin_password
+  postgres_password:
+    file: ${HOME:?}/.config/laravel-go/${COMPOSE_PROJECT_NAME}/secrets/postgres_password
+  redis_password:
+    file: ${HOME:?}/.config/laravel-go/${COMPOSE_PROJECT_NAME}/secrets/redis_password

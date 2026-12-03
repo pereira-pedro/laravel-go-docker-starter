@@ -1,0 +1,157 @@
+# Development stack: app (laravel dev) + postgres + redis.
+#
+# Self-contained: it does not depend on any other compose file. Always run it through
+# the Makefile (or with `--env-file .env.dev -f docker-compose.dev.yml`).
+# Configuration lives in .env.dev (copy .env.dev.example; `make init` does it for you).
+#
+# The project name below keeps its networks, volumes and containers separate from the
+# production stack.
+name: ${PROJECT:-laravel-go}-dev
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    image: ${PROJECT:-laravel-go}-app:dev
+    init: true
+    restart: unless-stopped
+    working_dir: /app
+    # `laravel dev` starts the HTTP server, ONE queue worker and the Vite Plus dev server.
+    # Do not start another worker: it would compete with this one.
+    command: ["laravel", "dev"]
+    env_file:
+      - path: .env.dev
+        required: true
+    environment:
+      SERVER_PORT: ${SERVER_PORT:-8000}
+      VITE_PORT: ${VITE_PORT:-5173}
+      DATABASE_URL: postgres://${POSTGRES_APP_USER:-laravel}:${POSTGRES_APP_PASSWORD:-password}@postgres:5432/${POSTGRES_APP_DB:-laravel}?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      TZ: UTC
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8000}:${SERVER_PORT:-8000}"
+      # The same number on both sides: the browser must reach Vite (and its HMR
+      # websocket) on the port Vite itself believes it uses.
+      - "${BIND_ADDRESS:-127.0.0.1}:${VITE_PORT:-5173}:${VITE_PORT:-5173}"
+    tmpfs:
+      # Hide credentials left by older installations under the source bind mount.
+      - /app/secrets:ro,mode=0555,noexec,nosuid,nodev
+    volumes:
+      # Source code: the only bind mount.
+      - .:/app
+      - app-storage:/app/storage
+      # Caches and dependencies live in named volumes, never in the host tree.
+      # node_modules in particular must not be shared with the host (macOS ARM64 vs Linux).
+      - go-mod:/go/pkg/mod
+      - go-build:/go/build-cache
+      - node-modules:/app/node_modules
+      - npm-cache:/npm-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # Liveness only: the server restarts on every Go change, so keep this lenient.
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:$${SERVER_PORT:-8000}/up"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 180s
+    # Air waits up to 20s for the server to stop (see .air.toml).
+    stop_grace_period: 30s
+    networks:
+      - edge
+      - backend
+    logging: *default-logging
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}
+    restart: unless-stopped
+    environment:
+      # Admin superuser: maintenance only, the application never uses it.
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+      # Application role and database, created once by docker/postgres/init/10-app-role.sh.
+      APP_DB_USER: ${POSTGRES_APP_USER:-laravel}
+      APP_DB_PASSWORD: ${POSTGRES_APP_PASSWORD:-password}
+      APP_DB_NAME: ${POSTGRES_APP_DB:-laravel}
+      # The test suite creates its own laravel_test_N databases next to the application one.
+      APP_DB_CREATEDB: "true"
+      TZ: UTC
+      PGTZ: UTC
+    command: ["postgres", "-c", "timezone=UTC", "-c", "log_timezone=UTC"]
+    volumes:
+      # PostgreSQL 18+ images keep PGDATA in /var/lib/postgresql/18/docker and declare
+      # /var/lib/postgresql as the volume (older images used /var/lib/postgresql/data).
+      - postgres-data:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1 so the temporary init-time server (unix socket only) does not count as ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    stop_grace_period: 30s
+    networks:
+      - backend
+    logging: *default-logging
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:8.8.4-alpine3.23@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5}
+    restart: unless-stopped
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      # Development runs Redis without a password, and Redis 8 then refuses every client that is
+      # not on the loopback interface, even with an explicit bind. The container only joins
+      # the backend network and has no published ports. Production has a password.
+      - --protected-mode
+      - "no"
+    volumes:
+      - redis-data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      # redis-cli exits 0 even on an error reply, so the answer itself is checked.
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    stop_grace_period: 30s
+    networks:
+      - backend
+    logging: *default-logging
+
+networks:
+  # Public side: where the application's ports are published on the host.
+  edge:
+    driver: bridge
+  # PostgreSQL and Redis live only here, with no ports published on the host.
+  backend:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  app-storage:
+  go-mod:
+  go-build:
+  node-modules:
+  npm-cache:
