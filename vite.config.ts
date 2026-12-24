@@ -1,6 +1,5 @@
 import inertia from '@inertiajs/vite';
 import tailwindcss from '@tailwindcss/vite';
-import { wgslVitePlugin } from '@vgpu/wgsl/loader-vite';
 import react from '@vitejs/plugin-react';
 import laravel from 'laravel-vite-plugin';
 import { defineConfig, lazyPlugins } from 'vite-plus';
@@ -10,7 +9,7 @@ import { defineConfig, lazyPlugins } from 'vite-plus';
 // Outside Docker none of these variables is set and Vite behaves as before.
 const env = process.env;
 
-export default defineConfig({
+export default defineConfig(({ isSsrBuild }) => ({
     lint: {
         ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**'],
         options: { denyWarnings: true, typeAware: true, typeCheck: true },
@@ -30,8 +29,8 @@ export default defineConfig({
         inertia(),
         react(),
         tailwindcss(),
-        wgslVitePlugin(),
     ]),
+    ssr: isSsrBuild ? { noExternal: true } : undefined,
     server: {
         host: env.VITE_HOST || 'localhost',
         port: Number(env.VITE_PORT) || 5173,
@@ -44,4 +43,4 @@ export default defineConfig({
             interval: Number(env.VITE_POLLING_INTERVAL) || 300,
         },
     },
-});
+}));

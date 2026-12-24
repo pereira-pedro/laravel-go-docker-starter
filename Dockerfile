@@ -27,8 +27,8 @@ ARG NODE_SHA256_ARM64=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd83391
 ARG DELVE_VERSION=v1.27.2
 # Laravel CLI installer. The script embeds the CLI version and the checksums of
 # its release artifacts, so pinning the script hash pins the CLI as well.
-ARG LARAVEL_INSTALLER_URL=https://laravel.com/install.sh
-ARG LARAVEL_INSTALLER_SHA256=307a4a9004730fd63dcf842f066af139b20dda984b48189a68c473447b0e0df3
+ARG LARAVEL_INSTALLER_URL=https://github.com/laravel/cli-releases/releases/download/v0.5.5/laravel-cli-installer.sh
+ARG LARAVEL_INSTALLER_SHA256=9eaa465b09550323f510ce4877a59c8b8c565f0ffb69d72475bebb972428f78f
 
 # =============================================================================
 # base

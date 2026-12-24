@@ -14,7 +14,7 @@ make init               # First setup: install dependencies, create the app key,
 make dev                # Start the app and print its URL
 ```
 
-Open the **Application** URL printed by `make dev` (default [http://localhost:8000](http://localhost:8000)). The welcome page shows the Laravel logo and a Documentation link. The Vite URL serves frontend assets. Visit [http://localhost:8000/api/version](http://localhost:8000/api/version) to see the framework version returned by Go as JSON. If you changed `APP_PORT`, use that port for both URLs.
+Open the **Application** URL printed by `make dev` (default [http://localhost:8000](http://localhost:8000)). The welcome page shows the Laravel Go version and a Documentation link. The Vite URL serves frontend assets. Visit [http://localhost:8000/api/version](http://localhost:8000/api/version) to see the framework version returned by Go as JSON. If you changed `APP_PORT`, use that port for both URLs.
 
 The first build downloads and compiles dependencies. If the browser cannot connect yet, run `make dev-ps` to see the service status and `make dev-logs SERVICE=app` to follow startup. Press Ctrl+C to leave the logs. If Docker reports a port conflict, change the affected [port in `.env.dev`](#ports) and rerun `make dev`.
 
@@ -102,9 +102,9 @@ The framework and its default dependencies (pgx and go-redis) are pure Go, so th
 | Base image | `ubuntu:26.04` (26.04.1 LTS) | Dockerfile base stage. |
 | Go | 1.27.4 | Official archive with an architecture-specific SHA-256 checksum (`TARGETARCH`). Uses `GOTOOLCHAIN=local`. |
 | Node.js | 26.14.0 (Lithium LTS) | Matches the `engines` range in `package.json`. The build verifies the archive checksum and runs `npm ci` with `engine-strict`. |
-| Laravel CLI | 0.4.0 | The build verifies the installer's pinned SHA-256 checksum before installing under `$HOME/.laravel/bin`. |
+| Laravel CLI | 0.5.5 | The build verifies the versioned installer's SHA-256 checksum before installing under `$HOME/.laravel/bin`. |
 | Delve | v1.27.2 | Development debugger. |
-| Laravel Go | `go.laravel.com v0.1.1` | Beta. See [known limitations](#known-beta-limitations). |
+| Laravel Go | `go.laravel.com v0.5.0` | Beta. See [known limitations](#known-beta-limitations). |
 | Vite Plus / Air | 1.8.0 / v1.67.4 | Defined in the generated `package.json`. |
 | PostgreSQL | 18.7 (Debian trixie) | Both environments use the same major version, pinned by tag and digest. |
 | Redis | 8.8.4 (Alpine 3.23) | Pinned by tag and digest. |
@@ -287,7 +287,7 @@ make prod-build           # Build the image, or use make prod-pull for a registr
 make prod-deploy          # Start the databases, run migrations, and start the app
 ```
 
-Set `APP_URL` to the public address. In production, Laravel accepts requests for that host and its subdomains and returns HTTP 400 for other hosts. The framework handles `/up` before host validation. Set `APP_VERSION` to an immutable tag such as `0.1.0` or `1.4.2`. Compose requires an explicit version. Keep secret values outside `.env.prod`.
+Set `APP_URL` to the public address. In production, Laravel accepts requests for that host and its subdomains and returns HTTP 400 for other hosts. The framework handles `/up` before host validation. Set `APP_VERSION` to an immutable tag such as `0.5.0` or `1.4.2`. Compose requires an explicit version. Keep secret values outside `.env.prod`.
 
 Compose sets `APP_ENV=production`, `APP_DEBUG=false`, `SERVER_HOST=0.0.0.0`, `SERVER_PORT=8000`, `LOG_CHANNEL=stderr`, `LOG_LEVEL=info`, `INERTIA_SSR=false`, `CACHE_STORE=redis`, `SESSION_DRIVER=redis`, `QUEUE_CONNECTION=redis`, `REDIS_DB=0`, and `REDIS_CACHE_DB=1`. The Go binary serves HTTP directly.
 
@@ -391,6 +391,8 @@ Supervisor runs in the foreground as a non-root user and manages `./app` and `./
 Set timeouts in `.env.prod`. Keep `SERVER_SHUTDOWN_TIMEOUT` (default 25 seconds) below `SERVER_STOP_TIMEOUT` (30 seconds). Set `WORKER_STOP_TIMEOUT` (120 seconds) to more than twice the longest job timeout. Set `APP_STOP_GRACE_PERIOD` (135 seconds) above the longest stop timeout. In a shutdown test with a 12-second job in progress, Docker waited for the job to finish and the container exited successfully.
 
 ## Migrations
+
+Use a fresh database for starter v0.5.0. Sessions have their own migration, and the cache and jobs migrations have new names. Running these migrations against a database initialized by the previous starter based on Laravel Go v0.1.1 would try to create tables that already exist.
 
 Deployments run migrations explicitly:
 
@@ -512,10 +514,10 @@ prod exec -T app tar -C /app -xzf - < "backups/<timestamp>/storage.tar.gz"
 
 ## Updating dependencies
 
-- **Go modules.** Open `make dev-shell`, then run `go get -u ./... && go mod tidy && go mod verify`. Commit `go.mod` and `go.sum`.
+- **Laravel Go.** In `make dev-shell`, run `go get go.laravel.com@latest && go mod tidy && go mod verify`. Read `docs/upgrade.md` in the new module with `cat "$(.agents/skills/writing-laravel-go-apps/scripts/docs-path.sh)/upgrade.md"`. Apply each intervening release's changes in order, then run `go vet ./...`, `go test ./...`, and `go run . route:list`. Commit `go.mod` and `go.sum` with the application changes.
 - **Frontend.** Use `npm update` or `npm install <package>@<version>` and commit `package-lock.json`. Production runs `npm ci` against the lockfile. The build skips `npm audit` to avoid a dependency on an external audit service.
 - **Go and Node.js.** Change `GO_VERSION` or `NODE_VERSION` and the matching SHA-256 checksums in `Dockerfile`. Go publishes hashes at `https://go.dev/dl/?mode=json`. Node.js publishes them at `https://nodejs.org/dist/v<version>/SHASUMS256.txt`. Check the `go` directive in `go.mod` and `engines` in `package.json`.
-- **Laravel CLI.** Download the installer with `curl -fsSL https://laravel.com/install.sh -o install.sh`, review it, and update `LARAVEL_INSTALLER_SHA256` using `shasum -a 256 install.sh`. A changed installer fails the build until its hash is updated.
+- **Laravel CLI.** Download `laravel-cli-installer.sh` from the chosen [CLI release](https://github.com/laravel/cli-releases/releases) and review it. Update `LARAVEL_INSTALLER_URL` in `Dockerfile` to the versioned release URL and set `LARAVEL_INSTALLER_SHA256` to the result of `shasum -a 256 laravel-cli-installer.sh`.
 - **PostgreSQL and Redis.** Update each image tag and digest together. Use `docker buildx imagetools inspect postgres:<tag>` to find the digest. A PostgreSQL major upgrade requires `pg_upgrade` or dump and restore before using the data with the new image.
 - **Base image and system packages.** The `ubuntu:26.04` tag tracks updates within 26.04. APT packages such as Supervisor, curl, and certificates also receive security updates. Run `make prod-build PULL=1` to pick up a newer base and publish a new `APP_VERSION`. For bit-for-bit reproducibility, also pin the base image digest (`FROM ubuntu:26.04@sha256:...`) and use an APT repository snapshot.
 
@@ -539,7 +541,7 @@ prod exec -T app tar -C /app -xzf - < "backups/<timestamp>/storage.tar.gz"
 
 ## Known beta limitations
 
-- The framework is on 0.x (`go.laravel.com v0.1.1`, CLI 0.4.0). APIs, commands, and configuration may change. The project pins the module and CLI installer. Review the module's `UPGRADE.md` before updating.
+- The framework is on 0.x. APIs, commands, and configuration may change between minor releases. The project pins the module and CLI installer. See [Updating dependencies](#updating-dependencies).
 - Migrations are forward-only. See [Rollback](#rollback).
 - `GET /up` checks the HTTP server. The repository's readiness script checks dependencies.
 - On first use, `laravel dev` downloads and compiles tools for Air and requires network access.

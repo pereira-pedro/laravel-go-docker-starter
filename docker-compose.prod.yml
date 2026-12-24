@@ -52,6 +52,8 @@ services:
       APP_ENV: production
       APP_DEBUG: "false"
       APP_NAME: ${APP_NAME:-Laravel}
+      APP_LOCALE: ${APP_LOCALE:-en}
+      APP_FALLBACK_LOCALE: ${APP_FALLBACK_LOCALE:-en}
       # Must be the public address: in production Laravel only answers requests for this host.
       APP_URL: ${APP_URL:?set APP_URL in .env.prod to the public URL of the application}
       APP_BASE_PATH: /app
